@@ -1,0 +1,19 @@
+bundle:
+  name: web3_pipeline
+
+include:
+  - resources/swaps.job.yml
+  - resources/tokens.job.yml
+  - resources/live.job.yml
+  - resources/daily.job.yml
+
+
+sync:
+  exclude:
+    - ".venv/**"
+    - "Getting high-frequency Web3 and stock data.md"
+
+targets:
+  dev:
+    default: true
+    mode: development

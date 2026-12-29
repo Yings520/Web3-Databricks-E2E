@@ -1,0 +1,5 @@
+name: web3_analytics
+version: "1.0.0"
+config-version: 2
+profile: web3_analytics
+model-paths: ["models"]

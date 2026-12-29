@@ -1,0 +1,14 @@
+{
+  "name": "uniswap-dashboard-embedding",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@databricks/aibi-client": "2.0.0"
+  },
+  "devDependencies": {
+    "vite": "8.4.6"
+  }
+}

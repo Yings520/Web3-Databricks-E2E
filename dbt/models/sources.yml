@@ -1,0 +1,11 @@
+version: 2
+
+sources:
+  - name: web3
+    database: workspace
+    schema: default
+    tables:
+      - name: historical_v3_swaps
+      - name: live_v3_swaps
+      - name: dim_pool
+      - name: dim_token

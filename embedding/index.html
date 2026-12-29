@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Uniswap Token Comparison</title>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>Uniswap Token Comparison</h1>
+          <p id="scope" hidden></p>
+        </div>
+        <form action="/auth/logout" method="post" id="logout" hidden>
+          <button type="submit">Sign out</button>
+        </form>
+      </header>
+      <section id="access">
+        <p id="status" role="status">Checking access…</p>
+        <a id="login" class="primary" href="/auth/login" hidden>Sign in with GitHub</a>
+        <button id="retry" type="button" hidden>Reload dashboard</button>
+      </section>
+      <div id="dashboard" aria-label="Uniswap swap dashboard" hidden></div>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -1,0 +1,33 @@
+resources:
+  jobs:
+    preview_swaps:
+      name: preview_swaps
+      parameters:
+        - name: archive_date
+          default: "2026-12-24"
+
+      tasks:
+        - task_key: apply_ddl
+          environment_key: preview
+          spark_python_task:
+            python_file: ../src/web3_pipeline/apply_ddl.py
+            parameters:
+              - "${workspace.file_path}/dbt/ddl"
+
+        - task_key: read_swaps
+          depends_on:
+            - task_key: apply_ddl
+          environment_key: preview
+          python_wheel_task:
+            package_name: web3-pipeline
+            entry_point: load_swaps
+            parameters:
+              - --archive-date
+              - "{{job.parameters.archive_date}}"
+
+      environments:
+        - environment_key: preview
+          spec:
+            environment_version: "4"
+            dependencies:
+              - ../dist/web3_pipeline-*.whl

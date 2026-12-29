@@ -1,0 +1,10 @@
+{
+  "languages": {
+    "Python": {
+      "formatter": [
+        { "code_action": "source.organizeImports.ruff" },
+        { "language_server": { "name": "ruff" } }
+      ]
+    }
+  }
+}

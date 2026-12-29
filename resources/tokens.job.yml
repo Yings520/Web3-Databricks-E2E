@@ -1,0 +1,27 @@
+resources:
+  jobs:
+    load_tokens:
+      name: load_tokens
+
+      tasks:
+        - task_key: apply_ddl
+          environment_key: tokens
+          spark_python_task:
+            python_file: ../src/web3_pipeline/apply_ddl.py
+            parameters:
+              - "${workspace.file_path}/dbt/ddl"
+
+        - task_key: read_token_metadata
+          depends_on:
+            - task_key: apply_ddl
+          environment_key: tokens
+          python_wheel_task:
+            package_name: web3-pipeline
+            entry_point: load_tokens
+
+      environments:
+        - environment_key: tokens
+          spec:
+            environment_version: "4"
+            dependencies:
+              - ../dist/web3_pipeline-*.whl

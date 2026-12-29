@@ -1,0 +1,14 @@
+.DS_Store
+.databricks/
+.dbt/
+.venv/
+__pycache__/
+.env
+.env.*
+!.env.example
+/dist/
+/dbt/target/
+/dbt/logs/
+/dbt/dbt_packages/
+/embedding/dist/
+/embedding/node_modules/

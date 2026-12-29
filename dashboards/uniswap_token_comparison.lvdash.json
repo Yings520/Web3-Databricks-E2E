@@ -1,0 +1,1609 @@
+{
+  "datasets": [
+    {
+      "name": "comparison",
+      "displayName": "Token performance",
+      "queryLines": [
+        "with usdc_pools as (\n",
+        "    select\n",
+        "        chain_id,\n",
+        "        pool_address,\n",
+        "        token0_address = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' as usdc_is_token0,\n",
+        "        case\n",
+        "            when token0_address = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' then token1_address\n",
+        "            else token0_address\n",
+        "        end as token_address\n",
+        "    from workspace.default.dim_pool\n",
+        "    where chain_id = 1\n",
+        "      and '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' in (token0_address, token1_address)\n",
+        "),\n",
+        "\n",
+        "pool_tokens as (\n",
+        "    select\n",
+        "        p.*,\n",
+        "        concat(case when p.token_address = '0x72e4f9f808c49a2a61de9c5896298920dc4eeea9' then 'HPOS10I' else coalesce(t.token_symbol, 'Unknown token') end, ' · ', substr(p.token_address, 3, 8)) as token\n",
+        "    from usdc_pools as p\n",
+        "    left join workspace.default.dim_token as t\n",
+        "        on p.chain_id = t.chain_id and p.token_address = t.token_address\n",
+        "),\n",
+        "\n",
+        "clock as (\n",
+        "    select date_from_unix_date(cast(floor(unix_seconds(current_timestamp()) / 86400) as int)) as utc_today\n",
+        "),\n",
+        "\n",
+        "settings as (\n",
+        "    select\n",
+        "        upper(coalesce(:grain, 'Hour')) as grain,\n",
+        "        coalesce(:date_range.min, date_sub(utc_today, 2)) as start_day,\n",
+        "        coalesce(:date_range.max, utc_today) as end_day,\n",
+        "        utc_today\n",
+        "    from clock\n",
+        "),\n",
+        "\n",
+        "selected_pools as (\n",
+        "    select *\n",
+        "    from pool_tokens\n",
+        "    where coalesce(size(:tokens), 0) <= 0 or array_contains(transform(:tokens, t -> if(t = 'BITCOIN · 72e4f9f8', 'HPOS10I · 72e4f9f8', t)), token)\n",
+        "),\n",
+        "\n",
+        "source_metrics as (\n",
+        "    select\n",
+        "        m.chain_id, m.pool_address,\n",
+        "        convert_timezone(current_timezone(), 'UTC', cast(m.minute_utc as timestamp_ntz)) as observed_at,\n",
+        "        m.open_price, m.high_price, m.low_price, m.close_price,\n",
+        "        m.volume_token0, m.volume_token1, m.swap_count,\n",
+        "        case when m.day_utc = cfg.utc_today then 'Ethereum live' else 'AWS historical' end as data_source\n",
+        "    from workspace.default.pool_metrics_1m as m\n",
+        "    inner join selected_pools as p on m.chain_id = p.chain_id and m.pool_address = p.pool_address\n",
+        "    cross join settings as cfg\n",
+        "    where m.day_utc between cfg.start_day and cfg.end_day\n",
+        "      and (cfg.grain in ('MINUTE', 'HOUR') or m.day_utc = cfg.utc_today)\n",
+        "\n",
+        "    union all\n",
+        "\n",
+        "    select\n",
+        "        d.chain_id, d.pool_address, cast(d.day_utc as timestamp_ntz) as observed_at,\n",
+        "        d.open_price, d.high_price, d.low_price, d.close_price,\n",
+        "        d.volume_token0, d.volume_token1, d.swap_count, 'AWS historical' as data_source\n",
+        "    from workspace.default.pool_metrics_1d as d\n",
+        "    inner join selected_pools as p on d.chain_id = p.chain_id and d.pool_address = p.pool_address\n",
+        "    cross join settings as cfg\n",
+        "    where d.day_utc between cfg.start_day and cfg.end_day\n",
+        "      and cfg.grain in ('DAY', 'MONTH', 'YEAR')\n",
+        "),\n",
+        "\n",
+        "quotes as (\n",
+        "    select\n",
+        "        p.token_address, p.token, m.pool_address, m.observed_at, m.swap_count, m.data_source,\n",
+        "        case when p.usdc_is_token0 then m.open_price else try_divide(1.0, m.open_price) end as open_usdc,\n",
+        "        case when p.usdc_is_token0 then m.high_price else try_divide(1.0, m.low_price) end as high_usdc,\n",
+        "        case when p.usdc_is_token0 then m.low_price else try_divide(1.0, m.high_price) end as low_usdc,\n",
+        "        case when p.usdc_is_token0 then m.close_price else try_divide(1.0, m.close_price) end as price_usdc,\n",
+        "        case when p.usdc_is_token0 then m.volume_token0 else m.volume_token1 end as volume_usdc\n",
+        "    from source_metrics as m\n",
+        "    inner join selected_pools as p on m.chain_id = p.chain_id and m.pool_address = p.pool_address\n",
+        "),\n",
+        "\n",
+        "ranked_pools as (\n",
+        "    select\n",
+        "        token_address, pool_address,\n",
+        "        row_number() over (\n",
+        "            partition by token_address\n",
+        "            order by sum(volume_usdc) desc nulls last, pool_address\n",
+        "        ) as pool_rank\n",
+        "    from quotes\n",
+        "    group by token_address, pool_address\n",
+        "),\n",
+        "\n",
+        "periods as (\n",
+        "    select\n",
+        "        q.token_address,\n",
+        "        q.token,\n",
+        "        cast(date_trunc(cfg.grain, q.observed_at) as timestamp_ntz) as bucket_utc,\n",
+        "        min_by(q.open_usdc, q.observed_at) filter (where q.open_usdc is not null) as open_usdc,\n",
+        "        max(q.high_usdc) as high_usdc,\n",
+        "        min(q.low_usdc) as low_usdc,\n",
+        "        max_by(q.price_usdc, q.observed_at) filter (where q.price_usdc is not null) as close_usdc,\n",
+        "        sum(case when q.data_source = 'AWS historical' then q.swap_count else 0 end) as historical_swaps,\n",
+        "        sum(case when q.data_source = 'Ethereum live' then q.swap_count else 0 end) as live_swaps,\n",
+        "        sum(q.volume_usdc) as volume_usdc,\n",
+        "        sum(q.swap_count) as swap_count\n",
+        "    from quotes as q\n",
+        "    inner join ranked_pools as p\n",
+        "        on q.token_address = p.token_address and q.pool_address = p.pool_address and p.pool_rank = 1\n",
+        "    cross join settings as cfg\n",
+        "    group by q.token_address, q.token, cast(date_trunc(cfg.grain, q.observed_at) as timestamp_ntz)\n",
+        "),\n",
+        "\n",
+        "focus_token as (\n",
+        "    select token_address\n",
+        "    from periods\n",
+        "    where close_usdc is not null\n",
+        "    group by token_address, token\n",
+        "    order by case when token = try_element_at(:tokens, 1) then 0 else 1 end,\n",
+        "        sum(volume_usdc) desc nulls last, token_address\n",
+        "    limit 1\n",
+        "),\n",
+        "\n",
+        "first_prices as (\n",
+        "    select token_address, min(bucket_utc) as first_bucket\n",
+        "    from periods\n",
+        "    where close_usdc is not null\n",
+        "    group by token_address\n",
+        "),\n",
+        "\n",
+        "comparison_start as (\n",
+        "    select max(first_bucket) as start_bucket\n",
+        "    from first_prices\n",
+        "),\n",
+        "\n",
+        "baselines as (\n",
+        "    select\n",
+        "        p.token_address,\n",
+        "        p.token,\n",
+        "        c.start_bucket,\n",
+        "        max_by(p.close_usdc, p.bucket_utc) as baseline_usdc\n",
+        "    from periods as p\n",
+        "    cross join comparison_start as c\n",
+        "    where p.close_usdc is not null and p.bucket_utc <= c.start_bucket\n",
+        "    group by p.token_address, p.token, c.start_bucket\n",
+        ")\n",
+        "\n",
+        "select\n",
+        "    p.token,\n",
+        "    p.bucket_utc,\n",
+        "    p.open_usdc, p.high_usdc, p.low_usdc, p.close_usdc,\n",
+        "    case\n",
+        "        when p.historical_swaps > 0 and p.live_swaps > 0 then 'Historical + live'\n",
+        "        when p.live_swaps > 0 then 'Ethereum live'\n",
+        "        else 'AWS historical'\n",
+        "    end as data_source,\n",
+        "    p.historical_swaps,\n",
+        "    p.live_swaps,\n",
+        "    f.token_address is not null as is_focus,\n",
+        "    p.volume_usdc,\n",
+        "    p.swap_count,\n",
+        "    case\n",
+        "        when p.bucket_utc = b.start_bucket then cast(0 as double)\n",
+        "        when p.bucket_utc > b.start_bucket then 100 * (try_divide(p.close_usdc, b.baseline_usdc) - 1) end as price_change_pct\n",
+        "from periods as p\n",
+        "left join baselines as b on p.token_address = b.token_address\n",
+        "left join focus_token as f on p.token_address = f.token_address\n",
+        "\n",
+        "union all\n",
+        "\n",
+        "select\n",
+        "    b.token,\n",
+        "    b.start_bucket,\n",
+        "    cast(null as double) as open_usdc,\n",
+        "    cast(null as double) as high_usdc,\n",
+        "    cast(null as double) as low_usdc,\n",
+        "    cast(null as double) as close_usdc,\n",
+        "    'Comparison baseline' as data_source,\n",
+        "    cast(null as bigint) as historical_swaps,\n",
+        "    cast(null as bigint) as live_swaps,\n",
+        "    false as is_focus,\n",
+        "    cast(null as double) as volume_usdc,\n",
+        "    cast(null as bigint) as swap_count,\n",
+        "    cast(0 as double) as price_change_pct\n",
+        "from baselines as b\n",
+        "left anti join periods as p\n",
+        "    on b.token_address = p.token_address and b.start_bucket = p.bucket_utc"
+      ],
+      "parameters": [
+        {
+          "displayName": "Time grain",
+          "keyword": "grain",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "Hour"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "displayName": "Tokens",
+          "keyword": "tokens",
+          "dataType": "STRING",
+          "complexType": "MULTI",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "WETH · c02aaa39"
+                },
+                {
+                  "value": "WBTC · 2260fac5"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "displayName": "Date range (UTC)",
+          "keyword": "date_range",
+          "dataType": "DATE",
+          "complexType": "RANGE",
+          "defaultSelection": {
+            "range": {
+              "dataType": "DATE",
+              "min": {
+                "value": "now-2d/d"
+              },
+              "max": {
+                "value": "now/d"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "grain_options",
+      "displayName": "Time grains",
+      "queryLines": [
+        "SELECT * FROM VALUES ('Minute'), ('Hour'), ('Day'), ('Month'), ('Year') AS grains(grain)"
+      ]
+    },
+    {
+      "name": "token_options",
+      "displayName": "USDC-quoted tokens",
+      "queryLines": [
+        "with usdc_pools as (\n",
+        "    select\n",
+        "        chain_id,\n",
+        "        pool_address,\n",
+        "        token0_address = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' as usdc_is_token0,\n",
+        "        case\n",
+        "            when token0_address = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' then token1_address\n",
+        "            else token0_address\n",
+        "        end as token_address\n",
+        "    from workspace.default.dim_pool\n",
+        "    where chain_id = 1\n",
+        "      and '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' in (token0_address, token1_address)\n",
+        "),\n",
+        "\n",
+        "pool_tokens as (\n",
+        "    select\n",
+        "        p.*,\n",
+        "        concat(case when p.token_address = '0x72e4f9f808c49a2a61de9c5896298920dc4eeea9' then 'HPOS10I' else coalesce(t.token_symbol, 'Unknown token') end, ' · ', substr(p.token_address, 3, 8)) as token\n",
+        "    from usdc_pools as p\n",
+        "    left join workspace.default.dim_token as t\n",
+        "        on p.chain_id = t.chain_id and p.token_address = t.token_address\n",
+        ")\n",
+        "select distinct token from pool_tokens order by token"
+      ]
+    },
+    {
+      "name": "source_status",
+      "displayName": "Ingestion coverage",
+      "queryLines": [
+        "with hours as (\n",
+        "    select max(day_utc) as latest_aws_day\n",
+        "    from workspace.default.pool_metrics_1d\n",
+        "),\n",
+        "\n",
+        "live_today as (\n",
+        "    select max(minute_utc) as latest_live_minute\n",
+        "    from workspace.default.pool_metrics_1m\n",
+        "    where unix_date(day_utc) = floor(unix_seconds(current_timestamp()) / 86400)\n",
+        ")\n",
+        "\n",
+        "select\n",
+        "    coalesce(date_format(latest_aws_day, 'MMM dd, yyyy'), 'No archive loaded') as archive_label,\n",
+        "    coalesce(\n",
+        "        concat(date_format(convert_timezone(current_timezone(), 'UTC', cast(latest_live_minute as timestamp_ntz)), 'MMM dd, HH:mm'), ' UTC'),\n",
+        "        'No trades today'\n",
+        "    ) as live_label\n",
+        "from hours\n",
+        "cross join live_today"
+      ]
+    },
+    {
+      "name": "live_tape",
+      "displayName": "Ethereum swaps",
+      "queryLines": [
+        "with usdc_pools as (\n",
+        "    select\n",
+        "        chain_id,\n",
+        "        pool_address,\n",
+        "        token0_address = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' as usdc_is_token0,\n",
+        "        case\n",
+        "            when token0_address = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' then token1_address\n",
+        "            else token0_address\n",
+        "        end as token_address\n",
+        "    from workspace.default.dim_pool\n",
+        "    where chain_id = 1\n",
+        "      and '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' in (token0_address, token1_address)\n",
+        "),\n",
+        "\n",
+        "pool_tokens as (\n",
+        "    select\n",
+        "        p.*,\n",
+        "        concat(case when p.token_address = '0x72e4f9f808c49a2a61de9c5896298920dc4eeea9' then 'HPOS10I' else coalesce(t.token_symbol, 'Unknown token') end, ' · ', substr(p.token_address, 3, 8)) as token\n",
+        "    from usdc_pools as p\n",
+        "    left join workspace.default.dim_token as t\n",
+        "        on p.chain_id = t.chain_id and p.token_address = t.token_address\n",
+        "),\n",
+        "\n",
+        "candidates as (\n",
+        "    select *\n",
+        "    from workspace.default.live_v3_swaps\n",
+        "    where floor(unix_seconds(block_timestamp_utc) / 86400) =\n",
+        "        floor(unix_seconds(current_timestamp()) / 86400)\n",
+        "),\n",
+        "\n",
+        "latest_swaps as (\n",
+        "    select\n",
+        "        s.*,\n",
+        "        p.token,\n",
+        "        p.usdc_is_token0,\n",
+        "        d.token0_decimals,\n",
+        "        d.token1_decimals,\n",
+        "        d.fee\n",
+        "    from candidates as s\n",
+        "    left anti join candidates as r\n",
+        "        on s.chain_id = r.chain_id and s.transaction_hash = r.transaction_hash\n",
+        "        and s.log_index = r.log_index and s.block_hash = r.block_hash and r.removed = true\n",
+        "    join pool_tokens as p on s.chain_id = p.chain_id and s.pool_address = p.pool_address\n",
+        "    join workspace.default.dim_pool as d on s.chain_id = d.chain_id and s.pool_address = d.pool_address\n",
+        "    where s.removed = false\n",
+        "      and (coalesce(size(:tokens), 0) <= 0 or array_contains(transform(:tokens, t -> if(t = 'BITCOIN · 72e4f9f8', 'HPOS10I · 72e4f9f8', t)), p.token))\n",
+        "    order by s.block_number desc, s.log_index desc\n",
+        "    limit 25\n",
+        "),\n",
+        "\n",
+        "amounts as (\n",
+        "    select *,\n",
+        "        try_cast(amount0_raw as double) / power(10, token0_decimals) as delta0,\n",
+        "        try_cast(amount1_raw as double) / power(10, token1_decimals) as delta1\n",
+        "    from latest_swaps\n",
+        "),\n",
+        "\n",
+        "labeled as (\n",
+        "    select *,\n",
+        "        case when usdc_is_token0 then delta1 else delta0 end as token_delta,\n",
+        "        abs(case when usdc_is_token0 then delta0 else delta1 end) as trade_usdc\n",
+        "    from amounts\n",
+        ")\n",
+        "\n",
+        "select\n",
+        "    date_format(convert_timezone(current_timezone(), 'UTC', cast(block_timestamp_utc as timestamp_ntz)), 'HH:mm:ss') as time_utc,\n",
+        "    token,\n",
+        "    case when token_delta < 0 then 'Buy' when token_delta > 0 then 'Sell' end as side,\n",
+        "    trade_usdc,\n",
+        "    try_divide(trade_usdc, abs(token_delta)) as price_usdc,\n",
+        "    fee / 10000.0 as fee_pct,\n",
+        "    block_number,\n",
+        "    log_index,\n",
+        "    concat(substr(transaction_hash, 1, 10), '…', substr(transaction_hash, -6)) as tx,\n",
+        "    transaction_hash\n",
+        "from labeled\n",
+        "order by block_number desc, log_index desc"
+      ],
+      "parameters": [
+        {
+          "displayName": "Tokens",
+          "keyword": "tokens",
+          "dataType": "STRING",
+          "complexType": "MULTI",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "WETH · c02aaa39"
+                },
+                {
+                  "value": "WBTC · 2260fac5"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "token_prices",
+      "displayName": "Latest price by token",
+      "queryLines": [
+        "with usdc_pools as (\n",
+        "    select\n",
+        "        chain_id,\n",
+        "        pool_address,\n",
+        "        token0_address = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' as usdc_is_token0,\n",
+        "        case\n",
+        "            when token0_address = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' then token1_address\n",
+        "            else token0_address\n",
+        "        end as token_address\n",
+        "    from workspace.default.dim_pool\n",
+        "    where chain_id = 1\n",
+        "      and '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' in (token0_address, token1_address)\n",
+        "),\n",
+        "\n",
+        "pool_tokens as (\n",
+        "    select\n",
+        "        p.*,\n",
+        "        concat(case when p.token_address = '0x72e4f9f808c49a2a61de9c5896298920dc4eeea9' then 'HPOS10I' else coalesce(t.token_symbol, 'Unknown token') end, ' · ', substr(p.token_address, 3, 8)) as token\n",
+        "    from usdc_pools as p\n",
+        "    left join workspace.default.dim_token as t\n",
+        "        on p.chain_id = t.chain_id and p.token_address = t.token_address\n",
+        "),\n",
+        "\n",
+        "clock as (\n",
+        "    select date_from_unix_date(cast(floor(unix_seconds(current_timestamp()) / 86400) as int)) as utc_today\n",
+        "),\n",
+        "\n",
+        "settings as (\n",
+        "    select\n",
+        "        upper(coalesce(:grain, 'Hour')) as grain,\n",
+        "        coalesce(:date_range.min, date_sub(utc_today, 2)) as start_day,\n",
+        "        coalesce(:date_range.max, utc_today) as end_day,\n",
+        "        utc_today\n",
+        "    from clock\n",
+        "),\n",
+        "\n",
+        "selected_pools as (\n",
+        "    select *\n",
+        "    from pool_tokens\n",
+        "    where coalesce(size(:tokens), 0) <= 0 or array_contains(transform(:tokens, t -> if(t = 'BITCOIN · 72e4f9f8', 'HPOS10I · 72e4f9f8', t)), token)\n",
+        "),\n",
+        "\n",
+        "source_metrics as (\n",
+        "    select\n",
+        "        m.chain_id, m.pool_address,\n",
+        "        convert_timezone(current_timezone(), 'UTC', cast(m.minute_utc as timestamp_ntz)) as observed_at,\n",
+        "        m.open_price, m.high_price, m.low_price, m.close_price,\n",
+        "        m.volume_token0, m.volume_token1, m.swap_count,\n",
+        "        case when m.day_utc = cfg.utc_today then 'Ethereum live' else 'AWS historical' end as data_source\n",
+        "    from workspace.default.pool_metrics_1m as m\n",
+        "    inner join selected_pools as p on m.chain_id = p.chain_id and m.pool_address = p.pool_address\n",
+        "    cross join settings as cfg\n",
+        "    where m.day_utc between cfg.start_day and cfg.end_day\n",
+        "      and (cfg.grain in ('MINUTE', 'HOUR') or m.day_utc = cfg.utc_today)\n",
+        "\n",
+        "    union all\n",
+        "\n",
+        "    select\n",
+        "        d.chain_id, d.pool_address, cast(d.day_utc as timestamp_ntz) as observed_at,\n",
+        "        d.open_price, d.high_price, d.low_price, d.close_price,\n",
+        "        d.volume_token0, d.volume_token1, d.swap_count, 'AWS historical' as data_source\n",
+        "    from workspace.default.pool_metrics_1d as d\n",
+        "    inner join selected_pools as p on d.chain_id = p.chain_id and d.pool_address = p.pool_address\n",
+        "    cross join settings as cfg\n",
+        "    where d.day_utc between cfg.start_day and cfg.end_day\n",
+        "      and cfg.grain in ('DAY', 'MONTH', 'YEAR')\n",
+        "),\n",
+        "\n",
+        "quotes as (\n",
+        "    select\n",
+        "        p.token_address, p.token, m.pool_address, m.observed_at, m.swap_count, m.data_source,\n",
+        "        case when p.usdc_is_token0 then m.open_price else try_divide(1.0, m.open_price) end as open_usdc,\n",
+        "        case when p.usdc_is_token0 then m.high_price else try_divide(1.0, m.low_price) end as high_usdc,\n",
+        "        case when p.usdc_is_token0 then m.low_price else try_divide(1.0, m.high_price) end as low_usdc,\n",
+        "        case when p.usdc_is_token0 then m.close_price else try_divide(1.0, m.close_price) end as price_usdc,\n",
+        "        case when p.usdc_is_token0 then m.volume_token0 else m.volume_token1 end as volume_usdc\n",
+        "    from source_metrics as m\n",
+        "    inner join selected_pools as p on m.chain_id = p.chain_id and m.pool_address = p.pool_address\n",
+        "),\n",
+        "\n",
+        "ranked_pools as (\n",
+        "    select\n",
+        "        token_address, pool_address,\n",
+        "        row_number() over (\n",
+        "            partition by token_address\n",
+        "            order by sum(volume_usdc) desc nulls last, pool_address\n",
+        "        ) as pool_rank\n",
+        "    from quotes\n",
+        "    group by token_address, pool_address\n",
+        "),\n",
+        "\n",
+        "periods as (\n",
+        "    select\n",
+        "        q.token_address,\n",
+        "        q.token,\n",
+        "        cast(date_trunc(cfg.grain, q.observed_at) as timestamp_ntz) as bucket_utc,\n",
+        "        min_by(q.open_usdc, q.observed_at) filter (where q.open_usdc is not null) as open_usdc,\n",
+        "        max(q.high_usdc) as high_usdc,\n",
+        "        min(q.low_usdc) as low_usdc,\n",
+        "        max_by(q.price_usdc, q.observed_at) filter (where q.price_usdc is not null) as close_usdc,\n",
+        "        sum(case when q.data_source = 'AWS historical' then q.swap_count else 0 end) as historical_swaps,\n",
+        "        sum(case when q.data_source = 'Ethereum live' then q.swap_count else 0 end) as live_swaps,\n",
+        "        sum(q.volume_usdc) as volume_usdc,\n",
+        "        sum(q.swap_count) as swap_count\n",
+        "    from quotes as q\n",
+        "    inner join ranked_pools as p\n",
+        "        on q.token_address = p.token_address and q.pool_address = p.pool_address and p.pool_rank = 1\n",
+        "    cross join settings as cfg\n",
+        "    group by q.token_address, q.token, cast(date_trunc(cfg.grain, q.observed_at) as timestamp_ntz)\n",
+        ")\n",
+        "\n",
+        "select\n",
+        "    token,\n",
+        "    close_usdc as last_usdc,\n",
+        "    case\n",
+        "        when close_usdc is null then null\n",
+        "        when historical_swaps > 0 and live_swaps > 0 then 'Historical + live'\n",
+        "        when live_swaps > 0 then 'Ethereum live'\n",
+        "        else 'AWS historical'\n",
+        "    end as source\n",
+        "from periods\n",
+        "qualify row_number() over (\n",
+        "    partition by token_address\n",
+        "    order by close_usdc is null, bucket_utc desc\n",
+        ") = 1\n",
+        "order by token"
+      ],
+      "parameters": [
+        {
+          "displayName": "Time grain",
+          "keyword": "grain",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "Hour"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "displayName": "Tokens",
+          "keyword": "tokens",
+          "dataType": "STRING",
+          "complexType": "MULTI",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "WETH · c02aaa39"
+                },
+                {
+                  "value": "WBTC · 2260fac5"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "displayName": "Date range (UTC)",
+          "keyword": "date_range",
+          "dataType": "DATE",
+          "complexType": "RANGE",
+          "defaultSelection": {
+            "range": {
+              "dataType": "DATE",
+              "min": {
+                "value": "now-2d/d"
+              },
+              "max": {
+                "value": "now/d"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "token_comparison",
+      "displayName": "Token comparison",
+      "layout": [
+        {
+          "widget": {
+            "name": "filter_date_range",
+            "queries": [
+              {
+                "name": "parameter_dashboards/01f201ea76b31fce9ace555a6f64480b/datasets/01f201fdcc7e1eca9e87fa57f9a94773_date_range",
+                "query": {
+                  "datasetName": "comparison",
+                  "parameters": [
+                    {
+                      "name": "date_range",
+                      "keyword": "date_range"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "parameter_dashboards/01f201ea76b31fce9ace555a6f64480b/datasets/01f201fdcc7e1ed88d39c2c25ff1adc2_date_range",
+                "query": {
+                  "datasetName": "token_prices",
+                  "parameters": [
+                    {
+                      "name": "date_range",
+                      "keyword": "date_range"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "value": "Date range (UTC)",
+                  "fields": []
+                }
+              },
+              "widgetType": "filter-date-range-picker",
+              "encodings": {
+                "fields": [
+                  {
+                    "parameterName": "date_range",
+                    "queryName": "parameter_dashboards/01f201ea76b31fce9ace555a6f64480b/datasets/01f201fdcc7e1eca9e87fa57f9a94773_date_range"
+                  },
+                  {
+                    "parameterName": "date_range",
+                    "queryName": "parameter_dashboards/01f201ea76b31fce9ace555a6f64480b/datasets/01f201fdcc7e1ed88d39c2c25ff1adc2_date_range"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "filter_grain",
+            "queries": [
+              {
+                "name": "grain_options_query",
+                "query": {
+                  "datasetName": "grain_options",
+                  "fields": [
+                    {
+                      "name": "grain",
+                      "expression": "`grain`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "grain_param",
+                "query": {
+                  "datasetName": "comparison",
+                  "parameters": [
+                    {
+                      "name": "grain",
+                      "keyword": "grain"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "token_prices_grain",
+                "query": {
+                  "datasetName": "token_prices",
+                  "parameters": [
+                    {
+                      "name": "grain",
+                      "keyword": "grain"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-single-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "grain",
+                    "queryName": "grain_options_query"
+                  },
+                  {
+                    "parameterName": "grain",
+                    "queryName": "grain_param"
+                  },
+                  {
+                    "parameterName": "grain",
+                    "queryName": "token_prices_grain"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Time grain"
+              },
+              "selection": {
+                "defaultSelection": {
+                  "values": {
+                    "dataType": "STRING",
+                    "values": [
+                      {
+                        "value": "Hour"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "filter_tokens",
+            "queries": [
+              {
+                "name": "tokens_options_query",
+                "query": {
+                  "datasetName": "token_options",
+                  "fields": [
+                    {
+                      "name": "token",
+                      "expression": "`token`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "tokens_param",
+                "query": {
+                  "datasetName": "comparison",
+                  "parameters": [
+                    {
+                      "name": "tokens",
+                      "keyword": "tokens"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "live_tape_tokens",
+                "query": {
+                  "datasetName": "live_tape",
+                  "parameters": [
+                    {
+                      "name": "tokens",
+                      "keyword": "tokens"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "token_prices_tokens",
+                "query": {
+                  "datasetName": "token_prices",
+                  "parameters": [
+                    {
+                      "name": "tokens",
+                      "keyword": "tokens"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "token",
+                    "queryName": "tokens_options_query"
+                  },
+                  {
+                    "parameterName": "tokens",
+                    "queryName": "tokens_param"
+                  },
+                  {
+                    "parameterName": "tokens",
+                    "queryName": "live_tape_tokens"
+                  },
+                  {
+                    "parameterName": "tokens",
+                    "queryName": "token_prices_tokens"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Compare tokens"
+              },
+              "selection": {
+                "defaultSelection": {
+                  "values": {
+                    "dataType": "STRING",
+                    "values": [
+                      {
+                        "value": "WETH · c02aaa39"
+                      },
+                      {
+                        "value": "WBTC · 2260fac5"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 7,
+            "y": 0,
+            "width": 5,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "source_coverage",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "source_status",
+                  "fields": [
+                    {
+                      "name": "archive_label",
+                      "expression": "`archive_label`"
+                    },
+                    {
+                      "name": "live_label",
+                      "expression": "`live_label`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 1,
+              "widgetType": "custom-vega-viz",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "archive_label"
+                  },
+                  {
+                    "fieldName": "live_label"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              },
+              "jsonSpec": {
+                "type": "vega-lite",
+                "spec": "{\"$schema\": \"https://vega.github.io/schema/vega-lite/v6.json\", \"data\": {\"name\": \"databricks_query\"}, \"width\": \"container\", \"height\": \"container\", \"config\": {\"autosize\": {\"type\": \"fit\", \"contains\": \"padding\"}, \"view\": {\"stroke\": null}}, \"layer\": [{\"mark\": {\"type\": \"text\", \"align\": \"left\", \"fontSize\": 12, \"fontWeight\": \"bold\", \"color\": {\"expr\": \"mode === 'dark' ? '#C1AEFF' : '#6849BE'\"}}, \"encoding\": {\"x\": {\"value\": {\"expr\": \"12\"}}, \"y\": {\"value\": 11}, \"text\": {\"value\": \"AWS ARCHIVE \\u00b7 CLOSED UTC DAYS\"}}}, {\"mark\": {\"type\": \"text\", \"align\": \"left\", \"fontSize\": 12, \"fontWeight\": \"bold\", \"color\": {\"expr\": \"mode === 'dark' ? '#62EED5' : '#086E66'\"}}, \"encoding\": {\"x\": {\"value\": {\"expr\": \"width / 2 + 12\"}}, \"y\": {\"value\": 11}, \"text\": {\"value\": \"ETHEREUM LIVE \\u00b7 TODAY UTC\"}}}, {\"mark\": {\"type\": \"text\", \"align\": \"left\", \"fontSize\": 23, \"fontWeight\": \"bold\", \"color\": {\"expr\": \"mode === 'dark' ? '#EBF2FF' : '#142240'\"}}, \"encoding\": {\"x\": {\"value\": {\"expr\": \"12\"}}, \"y\": {\"value\": 43}, \"text\": {\"field\": \"archive_label\", \"type\": \"nominal\"}}}, {\"mark\": {\"type\": \"text\", \"align\": \"left\", \"fontSize\": 23, \"fontWeight\": \"bold\", \"color\": {\"expr\": \"mode === 'dark' ? '#EBF2FF' : '#142240'\"}}, \"encoding\": {\"x\": {\"value\": {\"expr\": \"width / 2 + 12\"}}, \"y\": {\"value\": 43}, \"text\": {\"field\": \"live_label\", \"type\": \"nominal\"}}}]}"
+              },
+              "frame": {
+                "title": "Data coverage",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "range_volume",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "comparison",
+                  "fields": [
+                    {
+                      "name": "range_volume",
+                      "expression": "SUM(`volume_usdc`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "range_volume",
+                  "displayName": "Volume (USDC)",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  },
+                  "style": {
+                    "foreground": "#439CB2"
+                  }
+                }
+              },
+              "frame": {
+                "title": "Volume (USDC)",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "range_swaps",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "comparison",
+                  "fields": [
+                    {
+                      "name": "range_swaps",
+                      "expression": "SUM(`swap_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "range_swaps",
+                  "displayName": "Swaps",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  },
+                  "style": {
+                    "foreground": "#439CB2"
+                  }
+                }
+              },
+              "frame": {
+                "title": "Swaps",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 4,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "range_tokens",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "token_prices",
+                  "fields": [
+                    {
+                      "name": "range_tokens",
+                      "expression": "COUNT(`token`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "range_tokens",
+                  "displayName": "Tokens with swaps",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  },
+                  "style": {
+                    "foreground": "#439CB2"
+                  }
+                }
+              },
+              "frame": {
+                "title": "Tokens with swaps",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 4,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "price_change",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "comparison",
+                  "fields": [
+                    {
+                      "name": "bucket_utc",
+                      "expression": "`bucket_utc`"
+                    },
+                    {
+                      "name": "price_change_pct",
+                      "expression": "`price_change_pct`"
+                    },
+                    {
+                      "name": "token",
+                      "expression": "`token`"
+                    },
+                    {
+                      "name": "data_source",
+                      "expression": "`data_source`"
+                    },
+                    {
+                      "name": "historical_swaps",
+                      "expression": "`historical_swaps`"
+                    },
+                    {
+                      "name": "live_swaps",
+                      "expression": "`live_swaps`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showTitle": true,
+                "showDescription": true,
+                "title": {
+                  "value": "Price performance",
+                  "fields": []
+                },
+                "description": {
+                  "value": "All tokens start at 0% at the first comparable period.",
+                  "fields": []
+                }
+              },
+              "version": 1,
+              "jsonSpec": {
+                "type": "vega-lite",
+                "spec": "{\"$schema\": \"https://vega.github.io/schema/vega-lite/v6.json\", \"data\": {\"name\": \"databricks_query\"}, \"width\": \"container\", \"height\": \"container\", \"config\": {\"autosize\": {\"type\": \"fit\", \"contains\": \"padding\"}, \"view\": {\"stroke\": null}, \"legend\": {\"orient\": \"top\"}}, \"transform\": [{\"filter\": \"isValid(datum.price_change_pct)\"}], \"encoding\": {\"x\": {\"field\": \"bucket_utc\", \"type\": \"temporal\", \"scale\": {\"type\": \"utc\"}, \"title\": \"Time (UTC)\"}, \"y\": {\"field\": \"price_change_pct\", \"type\": \"quantitative\", \"scale\": {\"zero\": false}, \"title\": \"Price change (%)\"}, \"tooltip\": [{\"field\": \"bucket_utc\", \"type\": \"temporal\", \"title\": \"Time (UTC)\"}, {\"field\": \"token\", \"type\": \"nominal\", \"title\": \"Token\"}, {\"field\": \"data_source\", \"type\": \"nominal\", \"title\": \"Data source\"}, {\"field\": \"price_change_pct\", \"type\": \"quantitative\", \"format\": \".2f\", \"title\": \"Change (%)\"}, {\"field\": \"historical_swaps\", \"type\": \"quantitative\", \"format\": \",d\", \"title\": \"AWS swaps\"}, {\"field\": \"live_swaps\", \"type\": \"quantitative\", \"format\": \",d\", \"title\": \"Live swaps\"}]}, \"layer\": [{\"transform\": [{\"calculate\": \"datum.data_source === 'Ethereum live' || datum.data_source === 'Historical + live' ? toNumber(toDate(datum.bucket_utc)) : null\", \"as\": \"live_bucket\"}, {\"calculate\": \"datum.data_source === 'Historical + live' ? 1 : 0\", \"as\": \"mixed_bucket\"}, {\"joinaggregate\": [{\"op\": \"min\", \"field\": \"live_bucket\", \"as\": \"first_live\"}, {\"op\": \"max\", \"field\": \"mixed_bucket\", \"as\": \"contains_mixed\"}]}, {\"filter\": \"isValid(datum.first_live) && datum.data_source === 'AWS historical' && toNumber(toDate(datum.bucket_utc)) < datum.first_live\"}, {\"aggregate\": [{\"op\": \"min\", \"field\": \"first_live\", \"as\": \"first_live\"}, {\"op\": \"max\", \"field\": \"contains_mixed\", \"as\": \"contains_mixed\"}]}, {\"filter\": \"isValid(datum.first_live)\"}, {\"calculate\": \"toDate(datum.first_live)\", \"as\": \"boundary_utc\"}, {\"calculate\": \"datum.contains_mixed ? 'Includes live data' : 'Ethereum live'\", \"as\": \"right_label\"}], \"layer\": [{\"mark\": {\"type\": \"rule\", \"strokeWidth\": 2.4, \"color\": {\"expr\": \"mode === 'dark' ? '#B6C7DE' : '#4B627E'\"}}, \"encoding\": {\"x\": {\"field\": \"boundary_utc\", \"type\": \"temporal\", \"scale\": {\"type\": \"utc\"}, \"title\": \"Time (UTC)\"}, \"y\": {\"value\": 0}, \"y2\": {\"value\": {\"expr\": \"height\"}}, \"tooltip\": null}}, {\"mark\": {\"type\": \"text\", \"align\": \"left\", \"baseline\": \"bottom\", \"fontSize\": 12, \"fontWeight\": \"bold\", \"color\": {\"expr\": \"mode === 'dark' ? '#D9E5F4' : '#344761'\"}}, \"encoding\": {\"x\": {\"value\": 3}, \"y\": {\"value\": -8}, \"text\": {\"value\": \"AWS historical\"}, \"tooltip\": null}}, {\"mark\": {\"type\": \"text\", \"align\": \"right\", \"baseline\": \"bottom\", \"fontSize\": 12, \"fontWeight\": \"bold\", \"color\": {\"expr\": \"mode === 'dark' ? '#D9E5F4' : '#344761'\"}}, \"encoding\": {\"x\": {\"value\": {\"expr\": \"width - 3\"}}, \"y\": {\"value\": -8}, \"text\": {\"field\": \"right_label\", \"type\": \"nominal\"}, \"tooltip\": null}}]}, {\"mark\": {\"type\": \"line\", \"strokeWidth\": 2.2, \"strokeCap\": \"round\", \"point\": {\"filled\": true, \"size\": 14}}, \"encoding\": {\"color\": {\"field\": \"token\", \"type\": \"nominal\", \"title\": \"Token\", \"sort\": [\"WETH \\u00b7 c02aaa39\", \"WBTC \\u00b7 2260fac5\", \"LINK \\u00b7 51491077\"], \"scale\": {\"range\": [\"#18BBDC\", \"#9B71F5\", \"#13B88C\", \"#ED9B30\", \"#ED6BA8\", \"#668FF1\"]}}, \"detail\": {\"field\": \"data_source\", \"type\": \"nominal\"}}}]}"
+              },
+              "widgetType": "custom-vega-viz",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "bucket_utc"
+                  },
+                  {
+                    "fieldName": "price_change_pct"
+                  },
+                  {
+                    "fieldName": "token"
+                  },
+                  {
+                    "fieldName": "data_source"
+                  },
+                  {
+                    "fieldName": "historical_swaps"
+                  },
+                  {
+                    "fieldName": "live_swaps"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 6,
+            "width": 8,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "token_snapshot",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "token_prices",
+                  "fields": [
+                    {
+                      "name": "token",
+                      "expression": "`token`"
+                    },
+                    {
+                      "name": "last_usdc",
+                      "expression": "`last_usdc`"
+                    },
+                    {
+                      "name": "source",
+                      "expression": "`source`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "value": "Last price in range",
+                  "fields": []
+                }
+              },
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "token",
+                    "displayName": "Token"
+                  },
+                  {
+                    "fieldName": "last_usdc",
+                    "headerTooltip": "Latest trade price in the selected time range, in USDC per token.",
+                    "displayName": "Price (USDC)"
+                  },
+                  {
+                    "fieldName": "source",
+                    "displayName": "Source"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 6,
+            "width": 4,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "candlestick",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "comparison",
+                  "fields": [
+                    {
+                      "name": "bucket_utc",
+                      "expression": "`bucket_utc`"
+                    },
+                    {
+                      "name": "token",
+                      "expression": "`token`"
+                    },
+                    {
+                      "name": "data_source",
+                      "expression": "`data_source`"
+                    },
+                    {
+                      "name": "is_focus",
+                      "expression": "`is_focus`"
+                    },
+                    {
+                      "name": "open_usdc",
+                      "expression": "`open_usdc`"
+                    },
+                    {
+                      "name": "high_usdc",
+                      "expression": "`high_usdc`"
+                    },
+                    {
+                      "name": "low_usdc",
+                      "expression": "`low_usdc`"
+                    },
+                    {
+                      "name": "close_usdc",
+                      "expression": "`close_usdc`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 1,
+              "widgetType": "custom-vega-viz",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "bucket_utc"
+                  },
+                  {
+                    "fieldName": "token"
+                  },
+                  {
+                    "fieldName": "data_source"
+                  },
+                  {
+                    "fieldName": "is_focus"
+                  },
+                  {
+                    "fieldName": "open_usdc"
+                  },
+                  {
+                    "fieldName": "high_usdc"
+                  },
+                  {
+                    "fieldName": "low_usdc"
+                  },
+                  {
+                    "fieldName": "close_usdc"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              },
+              "jsonSpec": {
+                "type": "vega-lite",
+                "spec": "{\"$schema\": \"https://vega.github.io/schema/vega-lite/v6.json\", \"data\": {\"name\": \"databricks_query\"}, \"width\": \"container\", \"height\": \"container\", \"config\": {\"autosize\": {\"type\": \"fit\", \"contains\": \"padding\"}, \"view\": {\"stroke\": null}, \"legend\": {\"orient\": \"top\"}}, \"transform\": [{\"filter\": \"datum.is_focus && isValid(datum.close_usdc)\"}, {\"calculate\": \"datum.close_usdc >= datum.open_usdc ? 'Up or flat' : 'Down'\", \"as\": \"candle_direction\"}], \"encoding\": {\"x\": {\"field\": \"bucket_utc\", \"type\": \"temporal\", \"scale\": {\"type\": \"utc\"}, \"title\": \"Time (UTC)\"}, \"tooltip\": [{\"field\": \"token\", \"type\": \"nominal\", \"title\": \"Token\"}, {\"field\": \"bucket_utc\", \"type\": \"temporal\", \"title\": \"Time (UTC)\"}, {\"field\": \"data_source\", \"type\": \"nominal\", \"title\": \"Data source\"}, {\"field\": \"open_usdc\", \"type\": \"quantitative\", \"format\": \",.4~f\", \"title\": \"Open\"}, {\"field\": \"high_usdc\", \"type\": \"quantitative\", \"format\": \",.4~f\", \"title\": \"High\"}, {\"field\": \"low_usdc\", \"type\": \"quantitative\", \"format\": \",.4~f\", \"title\": \"Low\"}, {\"field\": \"close_usdc\", \"type\": \"quantitative\", \"format\": \",.4~f\", \"title\": \"Close\"}]}, \"layer\": [{\"transform\": [{\"calculate\": \"datum.data_source === 'Ethereum live' || datum.data_source === 'Historical + live' ? toNumber(toDate(datum.bucket_utc)) : null\", \"as\": \"live_bucket\"}, {\"calculate\": \"datum.data_source === 'Historical + live' ? 1 : 0\", \"as\": \"mixed_bucket\"}, {\"joinaggregate\": [{\"op\": \"min\", \"field\": \"live_bucket\", \"as\": \"first_live\"}, {\"op\": \"max\", \"field\": \"mixed_bucket\", \"as\": \"contains_mixed\"}]}, {\"filter\": \"isValid(datum.first_live) && datum.data_source === 'AWS historical' && toNumber(toDate(datum.bucket_utc)) < datum.first_live\"}, {\"aggregate\": [{\"op\": \"min\", \"field\": \"first_live\", \"as\": \"first_live\"}, {\"op\": \"max\", \"field\": \"contains_mixed\", \"as\": \"contains_mixed\"}]}, {\"filter\": \"isValid(datum.first_live)\"}, {\"calculate\": \"toDate(datum.first_live)\", \"as\": \"boundary_utc\"}, {\"calculate\": \"datum.contains_mixed ? 'Includes live data' : 'Ethereum live'\", \"as\": \"right_label\"}], \"layer\": [{\"mark\": {\"type\": \"rule\", \"strokeWidth\": 2.4, \"color\": {\"expr\": \"mode === 'dark' ? '#B6C7DE' : '#4B627E'\"}}, \"encoding\": {\"x\": {\"field\": \"boundary_utc\", \"type\": \"temporal\", \"scale\": {\"type\": \"utc\"}, \"title\": \"Time (UTC)\"}, \"y\": {\"value\": 0}, \"y2\": {\"value\": {\"expr\": \"height\"}}, \"tooltip\": null}}, {\"mark\": {\"type\": \"text\", \"align\": \"left\", \"baseline\": \"bottom\", \"fontSize\": 12, \"fontWeight\": \"bold\", \"color\": {\"expr\": \"mode === 'dark' ? '#D9E5F4' : '#344761'\"}}, \"encoding\": {\"x\": {\"value\": 3}, \"y\": {\"value\": -8}, \"text\": {\"value\": \"AWS historical\"}, \"tooltip\": null}}, {\"mark\": {\"type\": \"text\", \"align\": \"right\", \"baseline\": \"bottom\", \"fontSize\": 12, \"fontWeight\": \"bold\", \"color\": {\"expr\": \"mode === 'dark' ? '#D9E5F4' : '#344761'\"}}, \"encoding\": {\"x\": {\"value\": {\"expr\": \"width - 3\"}}, \"y\": {\"value\": -8}, \"text\": {\"field\": \"right_label\", \"type\": \"nominal\"}, \"tooltip\": null}}]}, {\"mark\": {\"type\": \"rule\", \"strokeWidth\": 1.4, \"strokeCap\": \"round\"}, \"encoding\": {\"y\": {\"field\": \"low_usdc\", \"type\": \"quantitative\", \"scale\": {\"zero\": false}, \"title\": \"Price (USDC)\"}, \"y2\": {\"field\": \"high_usdc\"}, \"color\": {\"field\": \"candle_direction\", \"type\": \"nominal\", \"title\": \"Price direction\", \"scale\": {\"domain\": [\"Up or flat\", \"Down\"], \"range\": [{\"expr\": \"mode === 'dark' ? '#56E6C0' : '#148269'\"}, {\"expr\": \"mode === 'dark' ? '#F089AF' : '#A9315A'\"}]}, \"legend\": {\"symbolType\": \"square\"}}}}, {\"mark\": {\"type\": \"bar\", \"size\": 6}, \"encoding\": {\"y\": {\"field\": \"open_usdc\", \"type\": \"quantitative\", \"scale\": {\"zero\": false}, \"title\": \"Price (USDC)\"}, \"y2\": {\"field\": \"close_usdc\"}, \"color\": {\"field\": \"candle_direction\", \"type\": \"nominal\", \"title\": \"Price direction\", \"scale\": {\"domain\": [\"Up or flat\", \"Down\"], \"range\": [{\"expr\": \"mode === 'dark' ? '#56E6C0' : '#148269'\"}, {\"expr\": \"mode === 'dark' ? '#F089AF' : '#A9315A'\"}]}, \"legend\": {\"symbolType\": \"square\"}}}}]}"
+              },
+              "frame": {
+                "title": "Price candles",
+                "showTitle": true,
+                "description": "Open, high, low and close for the first selected token with price data.",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 12,
+            "width": 8,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "traded_volume",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "comparison",
+                  "fields": [
+                    {
+                      "name": "bucket_utc",
+                      "expression": "`bucket_utc`"
+                    },
+                    {
+                      "name": "volume_usdc",
+                      "expression": "`volume_usdc`"
+                    },
+                    {
+                      "name": "token",
+                      "expression": "`token`"
+                    },
+                    {
+                      "name": "data_source",
+                      "expression": "`data_source`"
+                    },
+                    {
+                      "name": "historical_swaps",
+                      "expression": "`historical_swaps`"
+                    },
+                    {
+                      "name": "live_swaps",
+                      "expression": "`live_swaps`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "bucket_utc",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Time (UTC)"
+                },
+                "y": {
+                  "fieldName": "volume_usdc",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Volume (USDC)"
+                },
+                "color": {
+                  "fieldName": "token",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "WETH · c02aaa39",
+                        "color": "#18BBDC"
+                      },
+                      {
+                        "value": "WBTC · 2260fac5",
+                        "color": "#9B71F5"
+                      },
+                      {
+                        "value": "LINK · 51491077",
+                        "color": "#13B88C"
+                      }
+                    ]
+                  },
+                  "displayName": "Token"
+                },
+                "extra": [
+                  {
+                    "fieldName": "data_source",
+                    "displayName": "Data source"
+                  },
+                  {
+                    "fieldName": "historical_swaps",
+                    "displayName": "AWS swaps"
+                  },
+                  {
+                    "fieldName": "live_swaps",
+                    "displayName": "Live swaps"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Volume by period",
+                "showDescription": true,
+                "description": "USDC volume in each token’s selected pool."
+              },
+              "mark": {
+                "layout": "group"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 12,
+            "width": 4,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "live_swap_tape",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "live_tape",
+                  "fields": [
+                    {
+                      "name": "time_utc",
+                      "expression": "`time_utc`"
+                    },
+                    {
+                      "name": "token",
+                      "expression": "`token`"
+                    },
+                    {
+                      "name": "side",
+                      "expression": "`side`"
+                    },
+                    {
+                      "name": "trade_usdc",
+                      "expression": "`trade_usdc`"
+                    },
+                    {
+                      "name": "price_usdc",
+                      "expression": "`price_usdc`"
+                    },
+                    {
+                      "name": "fee_pct",
+                      "expression": "`fee_pct`"
+                    },
+                    {
+                      "name": "block_number",
+                      "expression": "`block_number`"
+                    },
+                    {
+                      "name": "tx",
+                      "expression": "`tx`"
+                    },
+                    {
+                      "name": "transaction_hash",
+                      "expression": "`transaction_hash`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "time_utc",
+                    "displayName": "Time (UTC)"
+                  },
+                  {
+                    "fieldName": "token",
+                    "displayName": "Token"
+                  },
+                  {
+                    "fieldName": "side",
+                    "displayName": "Side"
+                  },
+                  {
+                    "fieldName": "trade_usdc",
+                    "displayName": "Amount (USDC)",
+                    "format": {
+                      "type": "number-plain",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 2
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "price_usdc",
+                    "displayName": "Price (USDC)",
+                    "format": {
+                      "type": "number-plain",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 8
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "fee_pct",
+                    "displayName": "Fee (%)",
+                    "format": {
+                      "type": "number-plain",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 4
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "block_number",
+                    "displayName": "Block"
+                  },
+                  {
+                    "fieldName": "tx",
+                    "displayName": "Transaction",
+                    "link": {
+                      "templatedURL": "https://etherscan.io/tx/{{transaction_hash}}"
+                    }
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Live swaps",
+                "showTitle": true,
+                "description": "Latest 25 swaps for the selected tokens across their USDC pools today.",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 18,
+            "width": 12,
+            "height": 6
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "canvasBackgroundColor": {
+        "light": "#EEF3FC",
+        "dark": "#0A1020"
+      },
+      "widgetBackgroundColor": {
+        "light": "#FFFFFF",
+        "dark": "#121B2F"
+      },
+      "widgetBorderColor": {
+        "light": "#D6E1F2",
+        "dark": "#263553"
+      },
+      "fontColor": {
+        "light": "#142240",
+        "dark": "#EBF2FF"
+      },
+      "selectionColor": {
+        "light": "#5B47D6",
+        "dark": "#39D8E9"
+      },
+      "visualizationColors": [
+        "#18BBDC",
+        "#9B71F5",
+        "#13B88C",
+        "#ED9B30",
+        "#ED6BA8",
+        "#668FF1"
+      ],
+      "fontFamily": "Inter",
+      "widgetCornerRadius": 10,
+      "gridLineColor": {
+        "light": "#E0E8F7",
+        "dark": "#243047"
+      },
+      "axisLineColor": {
+        "light": "#A5B7D4",
+        "dark": "#536684"
+      }
+    }
+  }
+}

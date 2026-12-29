@@ -1,0 +1,30 @@
+resources:
+  jobs:
+    live_swaps:
+      name: live_swaps
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 0/5 * * * ?"
+        timezone_id: UTC
+        pause_status: UNPAUSED
+      tasks:
+        - task_key: apply_ddl
+          environment_key: live
+          spark_python_task:
+            python_file: ../src/web3_pipeline/apply_ddl.py
+            parameters:
+              - "${workspace.file_path}/dbt/ddl"
+
+        - task_key: collect_swaps
+          depends_on:
+            - task_key: apply_ddl
+          environment_key: live
+          spark_python_task:
+            python_file: ../src/web3_pipeline/collector.py
+
+      environments:
+        - environment_key: live
+          spec:
+            environment_version: "4"
+            dependencies:
+              - ../dist/web3_pipeline-*.whl
