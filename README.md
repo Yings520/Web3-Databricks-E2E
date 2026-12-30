@@ -6,14 +6,7 @@ The dashboard shows prices, trading volume, and swap counts for WETH/USDC and ot
 
 ## How it works
 
-```mermaid
-flowchart LR
-    AWS["AWS Ethereum logs"] --> History["Historical swaps in Delta"]
-    RPC["Ethereum WebSocket and RPC"] --> Live["Live swaps in Delta"]
-    History --> Models["dbt views"]
-    Live --> Models
-    Models --> Dashboard["Databricks AI/BI dashboard"]
-```
+![AWS historical archives and live Ethereum swaps feed the Databricks AI/BI dashboard through Delta Lake](docs/showcase/ingestion-pipeline.png)
 
 1. **Load historical trades.** Python and Polars read daily Ethereum logs from AWS Public Blockchain Data. The pipeline checks pool addresses against the Uniswap v3 factory, decodes the swap amounts, and writes verified swaps to Delta Lake.
 2. **Collect recent trades.** A Databricks job catches up on finalized blocks using PublicNode's Ethereum RPC, then listens for new swap events over a WebSocket. The daily archive job compares the two sources over the block range covered by the collector.
@@ -40,6 +33,10 @@ In one reconciliation check, all **28 swaps across three Ethereum blocks** match
 The [setup and run guide](docs/runbook.md) walks through each step.
 
 ## Dashboard demo
+
+![Uniswap Token Comparison dashboard showing data coverage, price performance, price candles, volume, and live swaps](docs/showcase/dashboard-overview.png)
+
+![Databricks demo comparing WETH and WBTC, changing the UTC date range and time grain, and reviewing the charts and live swaps](docs/showcase/uniswap-dashboard-hd.gif)
 
 Open the existing published dashboard with your Databricks account. [Uniswap Token Comparison](https://dbc-0517d118-6fcb.cloud.databricks.com/dashboardsv3/01f201ea76b31fce9ace555a6f64480b/published?o=7474653853632531)
 
